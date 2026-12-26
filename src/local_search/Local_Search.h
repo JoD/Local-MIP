@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <random>
 #include <string>
 #include <unordered_set>
@@ -130,6 +131,10 @@ private:
   double m_best_obj;
 
   std::atomic<double> m_logged_obj_value;
+
+  // Held by the searching thread while it writes the best solution, so that copy_best_solution() can be
+  // called from another thread meanwhile. The searching thread itself reads it without the lock.
+  mutable std::mutex m_best_mutex;
 
   // Atomic because terminate() is called from another thread than the one inside run_search: with a plain
   // bool the loop's exit test can be hoisted out of a spell of iterations that touch nothing else, and the
@@ -324,6 +329,11 @@ public:
 
   inline const std::vector<double>& get_solution() const;
 
+  // Copies the best solution and its objective value, and returns whether there is one. Unlike
+  // is_feasible() and get_solution(), this can be called while another thread is searching.
+  inline bool copy_best_solution(std::vector<double>& p_solution,
+                                 double& p_obj_value) const;
+
   void terminate() noexcept;
 
   void set_sol_path(const std::string& p_sol_path);
@@ -452,6 +462,8 @@ inline void Local_Search::update_best_solution()
   assert(m_var_best_value.size() == m_var_num);
   assert(m_var_current_value.size() == m_var_num);
   m_last_improve_step = m_cur_step;
+  std::lock_guard<std::mutex> lock(m_best_mutex);
+  m_is_found_feasible = true;
   memcpy(m_var_best_value.data(),
          m_var_current_value.data(),
          m_var_num * sizeof(double));
@@ -482,6 +494,17 @@ inline bool Local_Search::is_feasible() const
 inline const std::vector<double>& Local_Search::get_solution() const
 {
   return m_var_best_value;
+}
+
+inline bool Local_Search::copy_best_solution(std::vector<double>& p_solution,
+                                             double& p_obj_value) const
+{
+  std::lock_guard<std::mutex> lock(m_best_mutex);
+  if (!m_is_found_feasible)
+    return false;
+  p_solution = m_var_best_value;
+  p_obj_value = get_obj_value();
+  return true;
 }
 
 inline void Local_Search::reset_op(bool p_require_positive)

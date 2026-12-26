@@ -70,7 +70,6 @@ int Local_Search::run_search(const std::vector<double>& p_start_solution,
       if (!m_is_found_feasible || m_current_obj_breakthrough)
       {
         update_best_solution();
-        m_is_found_feasible = true;
         if (!m_has_objective)
           return 0;
       }
@@ -592,6 +591,7 @@ bool Local_Search::solve_objective_only()
 {
   if (m_con_num > 1)
     return false;
+  std::lock_guard<std::mutex> lock(m_best_mutex);
   auto is_neg_inf_bound = [](double bound)
   { return bound <= k_neg_inf + k_feas_tolerance; };
   auto is_pos_inf_bound = [](double bound)
