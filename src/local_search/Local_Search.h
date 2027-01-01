@@ -15,8 +15,8 @@
 #include "../model_data/Model_Con.h"
 #include "../model_data/Model_Manager.h"
 #include "../utils/global_defs.h"
-#include "../utils/solver_error.h"
 #include "context/context.h"
+#include "incumbent_trace.h"
 #include "neighbor/neighbor.h"
 #include "restart/restart.h"
 #include "scoring/scoring.h"
@@ -28,7 +28,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -68,7 +67,7 @@ private:
 
   bool m_is_keep_feas;
 
-  bool m_strct_feas;
+  bool m_strict_feas;
 
   bool m_break_eq_feas;
 
@@ -96,9 +95,17 @@ private:
 
   std::vector<size_t> m_con_pos_in_sat_idxs;
 
+  std::vector<size_t> m_dirty_con_idxs;
+
+  std::vector<unsigned char> m_con_activity_is_dirty;
+
   size_t m_activity_period;
 
   size_t m_activity_hits;
+
+  bool m_activity_dirty;
+
+  bool m_use_exact_double_activity;
 
   size_t m_cur_step;
 
@@ -129,6 +136,8 @@ private:
   size_t m_bms_random_op;
 
   double m_best_obj;
+
+  Incumbent_Trace m_incumbent_trace;
 
   std::atomic<double> m_logged_obj_value;
 
@@ -197,9 +206,8 @@ private:
 
   std::vector<Neighbor> m_explore_neighbor_list;
 
-  inline bool con_sat(size_t p_con_idx) const;
-
-  inline bool con_unsat(size_t p_con_idx) const;
+  template <typename Activity>
+  inline bool con_sat(size_t p_con_idx, Activity p_activity) const;
 
   inline void insert_unsat(size_t p_con_idx);
 
@@ -208,10 +216,6 @@ private:
   inline void insert_sat(size_t p_con_idx);
 
   inline void delete_sat(size_t p_con_idx);
-
-  inline bool tabu(size_t p_var_idx, double p_delta);
-
-  inline bool tabu_latest(size_t p_var_idx, double p_delta);
 
   double lift_move_operation(size_t p_term_idx, size_t p_var_idx);
 
@@ -228,9 +232,33 @@ private:
 
   bool solve_objective_only();
 
+  template <typename Accumulator>
+  bool solve_objective_only_impl();
+
   void init_state();
 
   void refresh_activities();
+
+  void refresh_dirty_activities();
+
+  inline void mark_activity_dirty(size_t p_con_idx);
+
+  template <typename Accumulator>
+  void refresh_activities_impl();
+
+  template <typename Accumulator>
+  Accumulator compute_activity(const Model_Con& p_con,
+                               const double* p_var_values) const;
+
+  template <typename Accumulator, bool Track_Dirty>
+  void update_affected_activities(const Model_Var& p_model_var,
+                                  double p_delta);
+
+  bool can_use_exact_double_activity() const;
+
+  bool con_allows_exact_double_activity(const Model_Con& p_con) const;
+
+  void configure_activity_arithmetic();
 
   double checked_move_value(size_t p_var_idx,
                             double p_delta,
@@ -265,7 +293,8 @@ public:
 
   using Neighbor_Cbk = Neighbor::Neighbor_Cbk;
 
-  Local_Search(const Model_Manager* p_model_manager);
+  explicit Local_Search(const Model_Manager* p_model_manager,
+                        double p_opt_tolerance = k_default_opt_tolerance);
 
   ~Local_Search();
 
@@ -321,6 +350,13 @@ public:
 
   void output_result() const;
 
+  void configure_incumbent_trace(bool p_enabled, double p_time_limit);
+
+  void start_incumbent_trace(
+      std::chrono::steady_clock::time_point p_start_time);
+
+  void finish_incumbent_trace();
+
   void write_sol() const;
 
   inline double get_obj_value() const;
@@ -339,6 +375,8 @@ public:
   void set_sol_path(const std::string& p_sol_path);
 
   void set_random_seed(uint32_t p_seed);
+
+  void set_opt_tolerance(double p_value) noexcept;
 
   void set_start_cbk(Start_Cbk p_start_cbk, void* p_user_data = nullptr);
 
@@ -403,22 +441,17 @@ public:
   void set_break_eq_feas(bool p_break_eq_feas);
 };
 
-inline bool Local_Search::con_sat(size_t p_con_idx) const
+template <typename Activity>
+inline bool Local_Search::con_sat(size_t p_con_idx,
+                                  Activity p_activity) const
 {
-  double gap = m_con_activity[p_con_idx] - m_con_constant[p_con_idx];
+  const Activity gap =
+      p_activity - static_cast<Activity>(m_con_constant[p_con_idx]);
+  const Activity tolerance =
+      static_cast<Activity>(m_model_manager->feas_tolerance());
   if (m_con_is_equality[p_con_idx])
-    return std::fabs(gap) <= k_feas_tolerance;
-  else
-    return gap <= k_feas_tolerance;
-}
-
-inline bool Local_Search::con_unsat(size_t p_con_idx) const
-{
-  double gap = m_con_activity[p_con_idx] - m_con_constant[p_con_idx];
-  if (m_con_is_equality[p_con_idx])
-    return std::fabs(gap) > k_feas_tolerance;
-  else
-    return gap > k_feas_tolerance;
+    return std::fabs(gap) <= tolerance;
+  return gap <= tolerance;
 }
 
 inline void Local_Search::insert_unsat(size_t p_con_idx)
@@ -457,6 +490,15 @@ inline void Local_Search::delete_sat(size_t p_con_idx)
   m_con_pos_in_sat_idxs[p_con_idx] = SIZE_MAX;
 }
 
+inline void Local_Search::mark_activity_dirty(size_t p_con_idx)
+{
+  if (m_con_activity_is_dirty[p_con_idx])
+    return;
+  m_con_activity_is_dirty[p_con_idx] = 1;
+  m_dirty_con_idxs.push_back(p_con_idx);
+  m_activity_dirty = true;
+}
+
 inline void Local_Search::update_best_solution()
 {
   assert(m_var_best_value.size() == m_var_num);
@@ -468,17 +510,17 @@ inline void Local_Search::update_best_solution()
          m_var_current_value.data(),
          m_var_num * sizeof(double));
   m_best_obj = m_con_activity[0];
-  m_con_constant[0] = m_best_obj - k_opt_tolerance;
+  m_con_constant[0] = m_best_obj - m_readonly_ctx.m_opt_tolerance;
   m_current_obj_breakthrough = false;
   publish_best_obj();
 }
 
 inline void Local_Search::publish_best_obj()
 {
-  m_logged_obj_value.store(
-      m_model_manager->is_min() *
-          (m_best_obj + m_model_manager->obj_offset()),
-      std::memory_order_relaxed);
+  const double objective = m_model_manager->is_min() *
+                           (m_best_obj + m_model_manager->obj_offset());
+  m_logged_obj_value.store(objective, std::memory_order_relaxed);
+  m_incumbent_trace.record(objective);
 }
 
 inline double Local_Search::get_obj_value() const
@@ -523,52 +565,4 @@ inline void Local_Search::reset_op(bool p_require_positive)
   m_best_var_idx = SIZE_MAX;
   m_best_delta = 0;
   m_best_age = SIZE_MAX;
-}
-
-inline bool
-Local_Search::explore_neighbor(std::vector<Neighbor>& p_explore_neighbors)
-{
-  assert(!p_explore_neighbors.empty());
-  bool validate_selected_move = m_scoring.has_neighbor_callback();
-  reset_op(true);
-  for (auto& neighbor : p_explore_neighbors)
-  {
-    m_op_var_deltas.clear();
-    m_op_var_idxs.clear();
-    m_op_size = 0;
-    if (&neighbor == &p_explore_neighbors.back())
-    {
-      reset_op(false);
-      m_weight.update(m_weight_ctx);
-    }
-    neighbor.explore(m_neighbor_ctx);
-    const bool user_defined = neighbor.is_user_defined();
-    if (user_defined)
-    {
-      validate_selected_move = true;
-      if (m_op_size > m_op_var_idxs.size() ||
-          m_op_size > m_op_var_deltas.size())
-      {
-        throw Solver_Error(
-            "neighbor callback returned inconsistent operation arrays");
-      }
-    }
-    else
-      assert(m_op_size <= m_op_var_idxs.size() &&
-             m_op_size <= m_op_var_deltas.size());
-    for (size_t op_idx = 0; op_idx < m_op_size; ++op_idx)
-    {
-      if (user_defined && m_op_var_idxs[op_idx] >= m_var_num)
-      {
-        throw Solver_Error(
-            "neighbor callback variable index is out of range: " +
-            std::to_string(m_op_var_idxs[op_idx]));
-      }
-      m_scoring.score_neighbor(
-          m_scoring_ctx, m_op_var_idxs[op_idx], m_op_var_deltas[op_idx]);
-    }
-    if (m_best_neighbor_score > 0)
-      break;
-  }
-  return validate_selected_move;
 }

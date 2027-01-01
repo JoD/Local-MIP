@@ -12,16 +12,15 @@
 =====================================================================================*/
 
 #include "../../utils/global_defs.h"
+#include "../../utils/string_utils.h"
 #include "../context/context.h"
 #include "neighbor.h"
-#include <algorithm>
 #include <cassert>
-#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -44,10 +43,10 @@ void Neighbor::Neighbor_Ctx::clear_ops()
   m_op_size = 0;
 }
 
-void Neighbor::Neighbor_Ctx::set_single_op(size_t p_var_idx, double p_delta)
+void Neighbor::Neighbor_Ctx::set_single_op(size_t p_var_idx,
+                                           double p_delta)
 {
-  m_op_var_idxs.clear();
-  m_op_var_deltas.clear();
+  clear_ops();
   m_op_var_idxs.push_back(p_var_idx);
   m_op_var_deltas.push_back(p_delta);
   m_op_size = 1;
@@ -66,12 +65,7 @@ Neighbor::Neighbor(const std::string& p_neighbor_name,
     : m_neighbor_cbk(nullptr), m_user_data(nullptr), m_bms_con(p_bms_con),
       m_bms_op(p_bms_op)
 {
-  std::string method = p_neighbor_name;
-  std::transform(method.begin(),
-                 method.end(),
-                 method.begin(),
-                 [](unsigned char ch)
-                 { return static_cast<char>(std::tolower(ch)); });
+  const std::string method = string_utils::to_lower_copy(p_neighbor_name);
   if (method.empty() || method == "unsat_mtm_bm")
     m_strategy = Strategy::unsat_mtm_bm;
   else if (method == "sat_mtm")
@@ -83,11 +77,8 @@ Neighbor::Neighbor(const std::string& p_neighbor_name,
   else if (method == "unsat_mtm_bm_random")
     m_strategy = Strategy::unsat_mtm_bm_random;
   else
-  {
-    printf("c unsupported neighbor method %s, fallback to unsat_mtm_bm.\n",
-           p_neighbor_name.c_str());
-    m_strategy = Strategy::unsat_mtm_bm;
-  }
+    throw std::invalid_argument("unsupported neighbor method: " +
+                                p_neighbor_name);
 }
 
 Neighbor::Neighbor(const std::string& p_neighbor_name,
@@ -142,7 +133,8 @@ double Neighbor::breakthrough_operation(size_t p_term_idx,
   double gap =
       p_ctx.m_shared.m_con_activity[0] - p_ctx.m_shared.m_con_constant[0];
   double coeff = model_obj.coeff(p_term_idx);
-  if (std::fabs(coeff) < k_zero_tolerance)
+  if (is_effectively_zero(coeff,
+                          p_ctx.m_shared.m_model_manager.zero_tolerance()))
     return 0;
   double delta = -(gap / coeff);
   if (!model_var.is_real())
@@ -152,8 +144,9 @@ double Neighbor::breakthrough_operation(size_t p_term_idx,
     else
       delta = std::ceil(delta);
   }
-  if (!model_var.in_bound(p_ctx.m_shared.m_var_current_value[p_var_idx] +
-                          delta))
+  if (!p_ctx.m_shared.m_model_manager.var_in_bound(
+          model_var,
+          p_ctx.m_shared.m_var_current_value[p_var_idx] + delta))
   {
     if (coeff > 0)
       delta = model_var.lower_bound() -
@@ -175,7 +168,8 @@ double Neighbor::inequality_mixed_tight_operation(size_t p_con_idx,
   double gap = p_ctx.m_shared.m_con_activity[p_con_idx] -
                p_ctx.m_shared.m_con_constant[p_con_idx];
   double coeff = model_con.coeff(p_term_idx);
-  if (std::fabs(coeff) < k_zero_tolerance)
+  if (is_effectively_zero(coeff,
+                          p_ctx.m_shared.m_model_manager.zero_tolerance()))
     return 0;
   double delta = -(gap / coeff);
   if (!model_var.is_real())
@@ -185,8 +179,9 @@ double Neighbor::inequality_mixed_tight_operation(size_t p_con_idx,
     else
       delta = std::ceil(delta);
   }
-  if (!model_var.in_bound(p_ctx.m_shared.m_var_current_value[p_var_idx] +
-                          delta))
+  if (!p_ctx.m_shared.m_model_manager.var_in_bound(
+          model_var,
+          p_ctx.m_shared.m_var_current_value[p_var_idx] + delta))
   {
     if (p_ctx.m_shared.m_con_pos_in_unsat_idxs[p_con_idx] != SIZE_MAX)
     {
@@ -220,13 +215,15 @@ double Neighbor::equality_mixed_tight_operation(size_t p_con_idx,
   double gap = p_ctx.m_shared.m_con_activity[p_con_idx] -
                p_ctx.m_shared.m_con_constant[p_con_idx];
   double coeff = model_con.coeff(p_term_idx);
-  if (std::fabs(coeff) < k_zero_tolerance)
+  if (is_effectively_zero(coeff,
+                          p_ctx.m_shared.m_model_manager.zero_tolerance()))
     return 0;
   double delta = -(gap / coeff);
   if (!model_var.is_real())
     delta = std::round(delta);
-  if (!model_var.in_bound(p_ctx.m_shared.m_var_current_value[p_var_idx] +
-                          delta))
+  if (!p_ctx.m_shared.m_model_manager.var_in_bound(
+          model_var,
+          p_ctx.m_shared.m_var_current_value[p_var_idx] + delta))
   {
     if ((gap > 0 && coeff > 0) || (gap < 0 && coeff < 0))
       delta = model_var.lower_bound() -

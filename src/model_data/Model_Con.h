@@ -13,7 +13,7 @@
 
 #pragma once
 #include "../utils/global_defs.h"
-#include <cmath>
+#include <algorithm>
 #include <cstddef>
 #include <string>
 #include <vector>
@@ -66,8 +66,6 @@ public:
   inline void set_rhs(double p_rhs);
 
   inline void set_coeff(size_t p_term_idx, double p_coeff);
-
-  inline bool verify_empty_sat() const;
 
   inline void add_type(Con_Type p_type);
 
@@ -154,12 +152,8 @@ inline const std::vector<double>& Model_Con::coeff_set() const
 
 inline bool Model_Con::has_type(Con_Type p_type) const
 {
-  for (const auto& type : m_types)
-  {
-    if (type == p_type)
-      return true;
-  }
-  return false;
+  return std::find(m_types.begin(), m_types.end(), p_type) !=
+         m_types.end();
 }
 
 inline const std::vector<Con_Type>& Model_Con::get_types() const
@@ -180,14 +174,6 @@ inline bool Model_Con::is_greater() const
 inline bool Model_Con::is_inferred_sat() const
 {
   return m_mark_inferred_sat;
-}
-
-inline bool Model_Con::verify_empty_sat() const
-{
-  if ((!m_is_equality && m_rhs + k_feas_tolerance >= 0) ||
-      (m_is_equality && std::fabs(m_rhs) <= k_feas_tolerance))
-    return true;
-  return false;
 }
 
 inline void Model_Con::add_type(Con_Type p_type)

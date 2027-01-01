@@ -14,15 +14,15 @@
 #include "../../model_data/Model_Manager.h"
 #include "../../model_data/Model_Var.h"
 #include "../../utils/global_defs.h"
+#include "../../utils/string_utils.h"
 #include "../context/context.h"
 #include "restart.h"
 #include <algorithm>
 #include <cassert>
-#include <cctype>
 #include <cmath>
 #include <cstddef>
-#include <cstdio>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -50,12 +50,7 @@ void Restart::set_cbk(Restart_Cbk p_restart_cbk, void* p_user_data)
 
 void Restart::set_method(const std::string& p_restart_name)
 {
-  std::string method = p_restart_name;
-  std::transform(method.begin(),
-                 method.end(),
-                 method.begin(),
-                 [](unsigned char ch)
-                 { return static_cast<char>(std::tolower(ch)); });
+  const std::string method = string_utils::to_lower_copy(p_restart_name);
   if (method.empty() || method == "random")
     m_default_strategy = Strategy::random;
   else if (method == "best")
@@ -63,11 +58,8 @@ void Restart::set_method(const std::string& p_restart_name)
   else if (method == "hybrid")
     m_default_strategy = Strategy::hybrid;
   else
-  {
-    printf("c unsupported restart method %s, fallback to random.\n",
-           p_restart_name.c_str());
-    m_default_strategy = Strategy::random;
-  }
+    throw std::invalid_argument("unsupported restart method: " +
+                                p_restart_name);
 }
 
 void Restart::set_restart_step(size_t p_restart_step)
@@ -113,7 +105,7 @@ void Restart::random_restart(Restart_Ctx& p_ctx) const
     const auto& model_var = p_ctx.m_shared.m_model_manager.var(var_idx);
     double value = sample_random_value(p_ctx, model_var);
     p_ctx.m_var_current_value[var_idx] = value;
-    assert(model_var.in_bound(value));
+    assert(p_ctx.m_shared.m_model_manager.var_in_bound(model_var, value));
   }
   reset_weights(p_ctx);
 }
@@ -134,7 +126,7 @@ void Restart::best_restart(Restart_Ctx& p_ctx) const
     double upper = model_var.upper_bound();
     value = std::clamp(value, lower, upper);
     p_ctx.m_var_current_value[var_idx] = value;
-    assert(model_var.in_bound(value));
+    assert(p_ctx.m_shared.m_model_manager.var_in_bound(model_var, value));
   }
   reset_weights(p_ctx);
 }
@@ -159,7 +151,7 @@ void Restart::hybrid_restart(Restart_Ctx& p_ctx) const
     double value =
         probability(p_ctx.m_rng) < 0.5 ? best_value : random_value;
     p_ctx.m_var_current_value[var_idx] = value;
-    assert(model_var.in_bound(value));
+    assert(p_ctx.m_shared.m_model_manager.var_in_bound(model_var, value));
   }
   reset_weights(p_ctx);
 }
@@ -172,9 +164,9 @@ double Restart::sample_random_value(Restart_Ctx& p_ctx,
   bool has_finite_lower = lower > k_neg_inf * 0.5;
   bool has_finite_upper = upper < k_inf * 0.5;
   double value = 0.0;
-  if (p_model_var.is_fixed())
+  if (p_model_var.type() == Var_Type::fixed)
     value = lower;
-  else if (p_model_var.is_binary())
+  else if (p_model_var.type() == Var_Type::binary)
   {
     std::uniform_int_distribution<int> distribution(0, 1);
     value = static_cast<double>(distribution(p_ctx.m_rng));
@@ -182,8 +174,8 @@ double Restart::sample_random_value(Restart_Ctx& p_ctx,
   else if (p_model_var.is_general_integer())
   {
     const bool can_sample_with_long_long =
-        has_finite_lower && has_finite_upper &&
-        fits_in_long_long(lower) && fits_in_long_long(upper);
+        has_finite_lower && has_finite_upper && fits_in_long_long(lower) &&
+        fits_in_long_long(upper);
     if (can_sample_with_long_long)
     {
       long long lower_int = static_cast<long long>(std::ceil(lower));
@@ -202,7 +194,7 @@ double Restart::sample_random_value(Restart_Ctx& p_ctx,
                      upper);
     else if (has_finite_lower && has_finite_upper)
     {
-      if (p_model_var.in_bound(0.0))
+      if (p_ctx.m_shared.m_model_manager.var_in_bound(p_model_var, 0.0))
         value = 0.0;
       else
         value = lower > 0.0 ? lower : upper;
