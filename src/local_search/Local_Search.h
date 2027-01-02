@@ -20,6 +20,7 @@
 #include "neighbor/neighbor.h"
 #include "restart/restart.h"
 #include "scoring/scoring.h"
+#include "search_index.h"
 #include "start/start.h"
 #include "weight/weight.h"
 #include <algorithm>
@@ -182,6 +183,8 @@ private:
 
   double m_best_delta;
 
+  Search_Index m_index;
+
   Readonly_Ctx m_readonly_ctx;
 
   Start::Start_Ctx m_start_ctx;
@@ -219,6 +222,11 @@ private:
 
   double lift_move_operation(size_t p_term_idx, size_t p_var_idx);
 
+  // The same for a binary variable, from the index.
+  double lift_flip_operation(size_t p_var_idx) const;
+
+  void update_lift_deltas_around(size_t p_var_idx);
+
   inline void update_best_solution();
 
   inline void publish_best_obj();
@@ -230,6 +238,8 @@ private:
 
   bool verify_solution() const;
 
+  bool verify_index() const;
+
   bool solve_objective_only();
 
   template <typename Accumulator>
@@ -238,6 +248,8 @@ private:
   void init_state();
 
   void refresh_activities();
+
+  void refresh_index();
 
   void refresh_dirty_activities();
 
@@ -253,6 +265,12 @@ private:
   template <typename Accumulator, bool Track_Dirty>
   void update_affected_activities(const Model_Var& p_model_var,
                                   double p_delta);
+
+  void update_indexed_activities(size_t p_var_idx, double p_delta);
+
+  // Tell the index whether a variable of the objective can still improve
+  // it.
+  void update_open_term(size_t p_var_idx);
 
   bool can_use_exact_double_activity() const;
 
@@ -511,6 +529,8 @@ inline void Local_Search::update_best_solution()
          m_var_num * sizeof(double));
   m_best_obj = m_con_activity[0];
   m_con_constant[0] = m_best_obj - m_readonly_ctx.m_opt_tolerance;
+  if (m_index.is_active())
+    m_index.set_objective_constant(m_con_constant[0]);
   m_current_obj_breakthrough = false;
   publish_best_obj();
 }

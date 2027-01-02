@@ -19,6 +19,7 @@
 #include "../context/context.h"
 #include "scoring.h"
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -53,8 +54,10 @@ Scoring::Neighbor_Ctx::Neighbor_Ctx(
     long& p_current_neighbor_subscore,
     size_t& p_current_best_age,
     size_t& p_current_best_var_idx,
-    double& p_current_best_delta)
-    : m_shared(p_shared), m_binary_op_stamp(p_binary_op_stamp),
+    double& p_current_best_delta,
+    Search_Index* p_index)
+    : m_shared(p_shared), m_index(p_index),
+      m_binary_op_stamp(p_binary_op_stamp),
       m_binary_op_stamp_token(p_binary_op_stamp_token),
       m_best_neighbor_score(p_current_neighbor_score),
       m_best_neighbor_subscore(p_current_neighbor_subscore),
@@ -77,6 +80,77 @@ void Scoring::score_neighbor(Neighbor_Ctx& p_ctx,
            p_var_idx,
            p_delta,
            m_neighbor_method == Neighbor_Method::progress_bonus);
+}
+
+void Scoring::score_neighbors(Neighbor_Ctx& p_ctx,
+                              const size_t* p_var_idxs,
+                              const double* p_deltas,
+                              size_t p_num) const
+{
+  assert(!m_neighbor_cbk && Search_Index::is_active(p_ctx.m_index));
+  constexpr size_t k_prefetch_distance = 12;
+  Search_Index& index = *p_ctx.m_index;
+  const bool use_bonus =
+      m_neighbor_method == Neighbor_Method::progress_bonus;
+  const bool is_found_feasible = p_ctx.m_shared.m_is_found_feasible;
+  const double best_obj = p_ctx.m_shared.m_best_obj;
+  const uint32_t stamp = p_ctx.m_binary_op_stamp_token;
+  const Search_Index::Con& obj = index.con(0);
+  int64_t best_score = p_ctx.m_best_neighbor_score;
+  int64_t best_subscore = p_ctx.m_best_neighbor_subscore;
+  size_t best_age = p_ctx.m_best_age;
+  size_t best_op = SIZE_MAX;
+  for (size_t op_idx = 0; op_idx < p_num; ++op_idx)
+  {
+    if (op_idx + k_prefetch_distance < p_num)
+      index.prefetch(p_var_idxs[op_idx + k_prefetch_distance]);
+    const size_t var_idx = p_var_idxs[op_idx];
+    const double delta = p_deltas[op_idx];
+    Search_Index::Var& var = index.var(var_idx);
+    if (var.binary)
+    {
+      if (var.stamp == stamp)
+        continue;
+      var.stamp = stamp;
+    }
+    if (var.is_unused)
+      continue;
+    int64_t score = index.score(var_idx, delta);
+    int64_t subscore = 0;
+    if (var.in_objective)
+    {
+      const double step = var.obj_coeff * delta;
+      if (is_found_feasible)
+      {
+        const double new_obj = obj.activity + step;
+        score += new_obj < obj.activity ? 2 * obj.weight : -2 * obj.weight;
+        if (use_bonus && new_obj < best_obj)
+          subscore = obj.weight;
+      }
+      else
+        score += index.part(obj, obj.activity, step) * obj.weight;
+    }
+    if (score < best_score)
+      continue;
+    const size_t age = var.last_step;
+    if (score == best_score &&
+        !(use_bonus ? best_subscore < subscore ||
+                          (best_subscore == subscore && age < best_age)
+                    : age < best_age))
+      continue;
+    best_op = op_idx;
+    best_score = score;
+    if (use_bonus)
+      best_subscore = subscore;
+    best_age = age;
+  }
+  if (best_op == SIZE_MAX)
+    return;
+  p_ctx.m_best_var_idx = p_var_idxs[best_op];
+  p_ctx.m_best_delta = p_deltas[best_op];
+  p_ctx.m_best_neighbor_score = best_score;
+  p_ctx.m_best_neighbor_subscore = best_subscore;
+  p_ctx.m_best_age = best_age;
 }
 
 void Scoring::progress(Neighbor_Ctx& p_ctx,

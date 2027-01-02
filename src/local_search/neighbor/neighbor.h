@@ -15,10 +15,10 @@
 
 #include "../../model_data/Model_Manager.h"
 #include "../context/context.h"
+#include "../search_index.h"
 #include <functional>
 #include <random>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -95,7 +95,15 @@ private:
   // Scratch of sample_idxs. Not static: several searches can run in one process, each on its own thread.
   std::vector<size_t> m_bms_idxs;
 
-  std::unordered_map<size_t, size_t> m_remap;
+  std::vector<size_t> m_sampled_idxs;
+
+  // Scratch of append_tight_ops.
+  std::vector<size_t> m_tight_var_idxs;
+
+  std::vector<double> m_tight_deltas;
+
+  // The identity, except while sample_idxs runs.
+  std::vector<size_t> m_remap;
 
   void explore_unsat_mtm_bm(Neighbor_Ctx& p_ctx);
 
@@ -122,6 +130,17 @@ private:
                                                size_t p_term_idx,
                                                size_t p_var_idx,
                                                Neighbor_Ctx& p_ctx);
+
+  // Appends the tight moves of a constraint's (or the objective's)
+  // variables that are not tabu, in their order, from the index.
+  enum class Tabu
+  {
+    tenure,
+    latest,
+  };
+
+  template <Tabu Rule>
+  void append_tight_ops(Neighbor_Ctx& p_ctx, size_t p_con_idx);
 
   static double breakthrough_operation(size_t p_term_idx,
                                        size_t p_var_idx,
@@ -190,25 +209,23 @@ Neighbor::sample_idxs(const std::vector<size_t>& p_source_idxs,
     return p_source_idxs;
   p_final_size = p_max_sample;
   m_bms_idxs.clear();
-  m_remap.clear();
   size_t available = p_source_idxs.size();
+  while (m_remap.size() < available)
+    m_remap.push_back(m_remap.size());
   for (size_t sample_idx = 0; sample_idx < p_max_sample; ++sample_idx)
   {
     std::uniform_int_distribution<size_t> dist(0, available - 1);
     size_t random_idx = dist(p_ctx.m_rng);
-    size_t actual_idx = random_idx;
-    auto it = m_remap.find(random_idx);
-    if (it != m_remap.end())
-      actual_idx = it->second;
-    size_t last_idx = available - 1;
-    size_t mapped_last = last_idx;
-    auto last_it = m_remap.find(last_idx);
-    if (last_it != m_remap.end())
-      mapped_last = last_it->second;
-    m_remap[random_idx] = mapped_last;
-    m_bms_idxs.push_back(p_source_idxs[actual_idx]);
+    m_bms_idxs.push_back(random_idx);
+    const size_t actual_idx = m_remap[random_idx];
     --available;
+    m_remap[random_idx] = m_remap[available];
+    m_sampled_idxs.push_back(p_source_idxs[actual_idx]);
   }
+  for (const size_t idx : m_bms_idxs)
+    m_remap[idx] = idx;
+  m_bms_idxs.swap(m_sampled_idxs);
+  m_sampled_idxs.clear();
   return m_bms_idxs;
 }
 

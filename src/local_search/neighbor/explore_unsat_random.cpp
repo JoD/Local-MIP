@@ -18,13 +18,19 @@
 
 void Neighbor::explore_unsat_random_bm(Neighbor_Ctx& p_ctx)
 {
+  const bool use_index =
+      Search_Index::is_active(p_ctx.m_shared.m_index);
   if (!p_ctx.m_shared.m_con_unsat_idxs.empty())
   {
     std::uniform_int_distribution<size_t> dist(
         0, p_ctx.m_shared.m_con_unsat_idxs.size() - 1);
     size_t con_idx = p_ctx.m_shared.m_con_unsat_idxs[dist(p_ctx.m_rng)];
     auto& model_con = p_ctx.m_shared.m_model_manager.con(con_idx);
-    for (size_t term_idx = 0; term_idx < model_con.term_num(); ++term_idx)
+    if (use_index)
+      append_tight_ops<Tabu::latest>(p_ctx, con_idx);
+    for (size_t term_idx = 0;
+         !use_index && term_idx < model_con.term_num();
+         ++term_idx)
     {
       size_t var_idx = model_con.var_idx(term_idx);
       double delta;
@@ -40,8 +46,12 @@ void Neighbor::explore_unsat_random_bm(Neighbor_Ctx& p_ctx)
     }
   }
   auto& model_obj = p_ctx.m_shared.m_model_manager.obj();
-  if (p_ctx.m_shared.m_is_found_feasible &&
-      !p_ctx.m_shared.m_current_obj_breakthrough)
+  const bool seek_breakthrough =
+      p_ctx.m_shared.m_is_found_feasible &&
+      !p_ctx.m_shared.m_current_obj_breakthrough;
+  if (seek_breakthrough && use_index)
+    append_tight_ops<Tabu::latest>(p_ctx, 0);
+  else if (seek_breakthrough)
     for (size_t term_idx = 0; term_idx < p_ctx.m_shared.m_obj_var_num;
          ++term_idx)
     {

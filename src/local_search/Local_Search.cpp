@@ -152,6 +152,16 @@ bool Local_Search::explore_neighbor(
     else
       assert(m_op_size <= m_op_var_idxs.size() &&
              m_op_size <= m_op_var_deltas.size());
+    if (!user_defined && m_index.is_active())
+    {
+      m_scoring.score_neighbors(m_scoring_ctx,
+                                m_op_var_idxs.data(),
+                                m_op_var_deltas.data(),
+                                m_op_size);
+      if (m_best_neighbor_score > 0)
+        break;
+      continue;
+    }
     for (size_t op_idx = 0; op_idx < m_op_size; ++op_idx)
     {
       if (user_defined && m_op_var_idxs[op_idx] >= m_var_num)
@@ -252,6 +262,8 @@ void Local_Search::add_variable(size_t p_var_idx)
   m_var_last_dec_step.push_back(0);
   m_binary_op_stamp.push_back(0);
   m_var_num = p_var_idx + 1;
+  if (m_index.is_active())
+    m_index.add_variable(*m_model_manager, value);
 }
 
 void Local_Search::add_constraint(size_t p_con_idx)
@@ -261,11 +273,16 @@ void Local_Search::add_constraint(size_t p_con_idx)
   assert(p_con_idx == m_con_num);
   assert(m_model_manager->con_num() == p_con_idx + 1);
   const auto& con = m_model_manager->con(p_con_idx);
-  // init_data() certified exact double arithmetic for the rows it saw, and under that certificate the
-  // activities are never recomputed. A row outside it takes the search back to long double. That needs no
-  // other work: the activities are still exact here, and none is marked dirty.
-  if (m_use_exact_double_activity && !con_allows_exact_double_activity(con))
+  // init_data() certified exact double arithmetic for the rows it saw, and
+  // under that certificate the activities are never recomputed. A row
+  // outside it takes the search back to long double. That needs no other
+  // work: the activities are still exact here, and none is marked dirty.
+  if (m_use_exact_double_activity &&
+      !con_allows_exact_double_activity(con))
+  {
     m_use_exact_double_activity = false;
+    m_index.deactivate();
+  }
   const long double activity =
       compute_activity<long double>(con, m_var_current_value.data());
   // Grow every per-constraint vector by one slot (in place: the contexts hold references to the vector
@@ -277,6 +294,8 @@ void Local_Search::add_constraint(size_t p_con_idx)
   m_con_pos_in_unsat_idxs.push_back(SIZE_MAX);
   m_con_pos_in_sat_idxs.push_back(SIZE_MAX);
   m_con_num = p_con_idx + 1;
+  if (m_index.is_active())
+    m_index.add_constraint(*m_model_manager, m_con_activity.back());
   if (con_sat(p_con_idx, activity))
     insert_sat(p_con_idx);
   else
@@ -333,7 +352,32 @@ bool Local_Search::verify_state_consistent() const
   for (size_t pos = 0; pos < m_con_sat_idxs.size(); ++pos)
     if (m_con_pos_in_sat_idxs[m_con_sat_idxs[pos]] != pos)
       return false;
-  return m_con_unsat_idxs.size() + m_con_sat_idxs.size() == m_con_num - 1;
+  if (m_con_unsat_idxs.size() + m_con_sat_idxs.size() != m_con_num - 1)
+    return false;
+  return !m_index.is_active() || verify_index();
+}
+
+bool Local_Search::verify_index() const
+{
+  for (size_t con_idx = 0; con_idx < m_con_num; ++con_idx)
+  {
+    const auto& con = m_index.con(con_idx);
+    if (con.activity != m_con_activity[con_idx] ||
+        con.constant != m_con_constant[con_idx] ||
+        con.weight != static_cast<int64_t>(m_con_weight[con_idx]))
+      return false;
+  }
+  for (size_t var_idx = 0; var_idx < m_var_num; ++var_idx)
+  {
+    const auto& var = m_index.var(var_idx);
+    if (var.value != m_var_current_value[var_idx] ||
+        var.allow_inc_step != m_var_allow_inc_step[var_idx] ||
+        var.allow_dec_step != m_var_allow_dec_step[var_idx] ||
+        var.last_step != std::max(m_var_last_inc_step[var_idx],
+                                  m_var_last_dec_step[var_idx]))
+      return false;
+  }
+  return m_index.verify();
 }
 
 bool Local_Search::finalize_result()
@@ -442,6 +486,34 @@ void Local_Search::refresh_activities()
     refresh_activities_impl<double>();
   else
     refresh_activities_impl<long double>();
+  refresh_index();
+}
+
+void Local_Search::refresh_index()
+{
+  if (m_index.is_active())
+    m_index.refresh(m_var_current_value,
+                    m_var_allow_inc_step,
+                    m_var_allow_dec_step,
+                    m_var_last_inc_step,
+                    m_var_last_dec_step,
+                    m_con_activity,
+                    m_con_constant,
+                    m_con_weight);
+  for (size_t term_idx = 0;
+       m_index.is_active() && term_idx < m_obj_var_num;
+       ++term_idx)
+    update_open_term(m_model_manager->obj().var_idx(term_idx));
+}
+
+void Local_Search::update_open_term(size_t p_var_idx)
+{
+  const auto& model_var = m_model_manager->var(p_var_idx);
+  const double cheapest = m_var_obj_cost[p_var_idx] > 0
+                              ? model_var.lower_bound()
+                              : model_var.upper_bound();
+  m_index.set_open(m_model_manager->var_id_to_obj_idx(p_var_idx),
+                   m_var_current_value[p_var_idx] != cheapest);
 }
 
 void Local_Search::refresh_dirty_activities()
@@ -552,6 +624,42 @@ void Local_Search::update_affected_activities(const Model_Var& p_model_var,
   }
 }
 
+void Local_Search::update_indexed_activities(size_t p_var_idx,
+                                             double p_delta)
+{
+  const Search_Index::Var& var = m_index.var(p_var_idx);
+  if (var.in_objective)
+  {
+    const double activity = m_con_activity[0] + var.obj_coeff * p_delta;
+    m_current_obj_breakthrough = activity <= m_con_constant[0];
+    m_con_activity[0] = activity;
+    m_index.set_objective_activity(activity);
+    update_open_term(p_var_idx);
+  }
+  for (const Search_Index::Term& term : m_index.column(p_var_idx))
+  {
+    const Search_Index::Con& con = m_index.con(term.con_idx);
+    const double activity = con.activity + term.coeff * p_delta;
+    const bool was_sat = m_index.is_satisfied(con, con.activity);
+    const bool now_sat = m_index.is_satisfied(con, activity);
+    m_con_activity[term.con_idx] = activity;
+    m_index.change_activity(term.con_idx, activity);
+    if (was_sat == now_sat)
+      continue;
+    if (now_sat)
+    {
+      delete_unsat(term.con_idx);
+      insert_sat(term.con_idx);
+    }
+    else
+    {
+      delete_sat(term.con_idx);
+      insert_unsat(term.con_idx);
+    }
+  }
+  m_index.finish_move(p_var_idx, m_var_current_value[p_var_idx]);
+}
+
 void Local_Search::apply_move(size_t p_var_idx, double p_delta)
 {
   if (p_var_idx == SIZE_MAX || p_delta == 0)
@@ -567,7 +675,9 @@ void Local_Search::apply_move(size_t p_var_idx, double p_delta)
         model_var.upper_bound() - m_var_current_value[p_var_idx]);
   }
   m_var_current_value[p_var_idx] += p_delta;
-  if (m_use_exact_double_activity)
+  if (m_index.is_active())
+    update_indexed_activities(p_var_idx, p_delta);
+  else if (m_use_exact_double_activity)
     update_affected_activities<double, false>(model_var, p_delta);
   else
   {
@@ -589,6 +699,13 @@ void Local_Search::apply_move(size_t p_var_idx, double p_delta)
     m_var_last_dec_step[p_var_idx] = m_cur_step;
     m_var_allow_inc_step[p_var_idx] =
         m_cur_step + m_tabu_base + tabu_offset;
+  }
+  if (m_index.is_active())
+  {
+    Search_Index::Var& var = m_index.var(p_var_idx);
+    var.allow_inc_step = m_var_allow_inc_step[p_var_idx];
+    var.allow_dec_step = m_var_allow_dec_step[p_var_idx];
+    var.last_step = m_cur_step;
   }
   if (m_con_unsat_idxs.size() < m_min_unsat_con)
     m_min_unsat_con = m_con_unsat_idxs.size();
@@ -871,6 +988,11 @@ void Local_Search::init_data()
   m_dirty_con_idxs.reserve(m_con_num);
   for (size_t con_idx = 1; con_idx < m_con_num; con_idx++)
     m_con_constant[con_idx] = m_model_manager->con(con_idx).rhs();
+  if (m_use_exact_double_activity && !m_weight.has_user_callback() &&
+      !m_scoring.has_neighbor_callback())
+    m_index.build(*m_model_manager);
+  else
+    m_index.deactivate();
   if (m_explore_neighbor_list.empty())
     reset_default_neighbor_list();
 }
@@ -1062,13 +1184,14 @@ Local_Search::Local_Search(const Model_Manager* p_model_manager,
                      m_current_obj_breakthrough,
                      p_model_manager->binary_idx_list(),
                      p_model_manager->non_fixed_var_idxs(),
-                     p_opt_tolerance),
+                     p_opt_tolerance,
+                     &m_index),
       m_start_ctx(m_readonly_ctx, m_var_current_value, m_rng),
       m_restart_ctx(m_readonly_ctx,
                     m_var_current_value,
                     m_rng,
                     m_con_weight),
-      m_weight_ctx(m_readonly_ctx, m_rng, m_con_weight),
+      m_weight_ctx(m_readonly_ctx, m_rng, m_con_weight, &m_index),
       m_lift_ctx(m_readonly_ctx,
                  m_rng,
                  m_best_lift_score,
@@ -1082,7 +1205,8 @@ Local_Search::Local_Search(const Model_Manager* p_model_manager,
                     m_best_neighbor_subscore,
                     m_best_age,
                     m_best_var_idx,
-                    m_best_delta),
+                    m_best_delta,
+                    &m_index),
       m_neighbor_ctx(m_readonly_ctx,
                      m_op_var_idxs,
                      m_op_var_deltas,
@@ -1144,6 +1268,7 @@ void Local_Search::set_restart_step(size_t p_value)
 void Local_Search::set_weight_cbk(Weight_Cbk p_weight_cbk,
                                   void* p_user_data)
 {
+  m_index.deactivate();
   m_weight.set_cbk(std::move(p_weight_cbk), p_user_data);
 }
 
@@ -1179,6 +1304,7 @@ void Local_Search::set_lift_scoring_cbk(Lift_Scoring_Cbk p_cbk,
 void Local_Search::set_neighbor_scoring_cbk(Neighbor_Scoring_Cbk p_cbk,
                                             void* p_user_data)
 {
+  m_index.deactivate();
   m_scoring.set_neighbor_cbk(std::move(p_cbk), p_user_data);
 }
 

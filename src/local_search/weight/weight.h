@@ -15,6 +15,7 @@
 
 #include "../../model_data/Model_Manager.h"
 #include "../context/context.h"
+#include "../search_index.h"
 #include <cstddef>
 #include <functional>
 #include <random>
@@ -29,7 +30,8 @@ public:
   public:
     Weight_Ctx(const Readonly_Ctx& p_shared,
                std::mt19937& p_rng,
-               std::vector<size_t>& p_con_weight);
+               std::vector<size_t>& p_con_weight,
+               Search_Index* p_index = nullptr);
 
     Weight_Ctx(const Weight_Ctx&) = delete;
 
@@ -40,6 +42,8 @@ public:
     std::mt19937& m_rng;
 
     std::vector<size_t>& m_con_weight;
+
+    Search_Index* m_index;
   };
 
   using Weight_Cbk = std::function<void(Weight_Ctx&, void*)>;
@@ -53,6 +57,11 @@ public:
   void set_smooth_probability(size_t p_weight_smooth_prob);
 
   const size_t& smooth_probability() const;
+
+  bool has_user_callback() const
+  {
+    return m_user_cbk != nullptr;
+  }
 
   void update(Weight_Ctx& p_ctx) const;
 

@@ -18,6 +18,8 @@ void Neighbor::explore_unsat_mtm_bm(Neighbor_Ctx& p_ctx)
 {
   if (m_bms_con == 0 || m_bms_op == 0)
     return;
+  const bool use_index =
+      Search_Index::is_active(p_ctx.m_shared.m_index);
   if (!p_ctx.m_shared.m_con_unsat_idxs.empty())
   {
     size_t neighbor_size = 0;
@@ -28,7 +30,10 @@ void Neighbor::explore_unsat_mtm_bm(Neighbor_Ctx& p_ctx)
     {
       size_t con_idx = neighbor_con_idxs.at(neighbor_idx);
       auto& model_con = p_ctx.m_shared.m_model_manager.con(con_idx);
-      for (size_t term_idx = 0; term_idx < model_con.term_num();
+      if (use_index)
+        append_tight_ops<Tabu::tenure>(p_ctx, con_idx);
+      for (size_t term_idx = 0;
+           !use_index && term_idx < model_con.term_num();
            ++term_idx)
       {
         size_t var_idx = model_con.var_idx(term_idx);
@@ -46,8 +51,12 @@ void Neighbor::explore_unsat_mtm_bm(Neighbor_Ctx& p_ctx)
     }
   }
   auto& model_obj = p_ctx.m_shared.m_model_manager.obj();
-  if (p_ctx.m_shared.m_is_found_feasible &&
-      !p_ctx.m_shared.m_current_obj_breakthrough)
+  const bool seek_breakthrough =
+      p_ctx.m_shared.m_is_found_feasible &&
+      !p_ctx.m_shared.m_current_obj_breakthrough;
+  if (seek_breakthrough && use_index)
+    append_tight_ops<Tabu::tenure>(p_ctx, 0);
+  else if (seek_breakthrough)
     for (size_t term_idx = 0; term_idx < p_ctx.m_shared.m_obj_var_num;
          ++term_idx)
     {

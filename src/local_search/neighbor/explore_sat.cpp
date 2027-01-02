@@ -33,6 +33,11 @@ void Neighbor::explore_sat_mtm(Neighbor_Ctx& p_ctx)
       if (p_ctx.m_shared.m_con_is_equality[con_idx] ||
           model_con.is_inferred_sat())
         continue;
+      if (Search_Index::is_active(p_ctx.m_shared.m_index))
+      {
+        append_tight_ops<Tabu::tenure>(p_ctx, con_idx);
+        continue;
+      }
       for (size_t term_idx = 0; term_idx < model_con.term_num();
            ++term_idx)
       {

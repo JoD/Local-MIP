@@ -19,6 +19,8 @@
 
 class Model_Manager;
 
+class Search_Index;
+
 struct Readonly_Ctx
 {
   Readonly_Ctx(const Model_Manager& p_model_manager,
@@ -44,7 +46,8 @@ struct Readonly_Ctx
                const bool& p_current_obj_breakthrough,
                const std::vector<size_t>& p_binary_idx_list,
                const std::vector<size_t>& p_non_fixed_var_idx_list,
-               double p_opt_tolerance = k_default_opt_tolerance);
+               double p_opt_tolerance = k_default_opt_tolerance,
+               const Search_Index* p_index = nullptr);
 
   const Model_Manager& m_model_manager;
 
@@ -93,6 +96,10 @@ struct Readonly_Ctx
   const std::vector<size_t>& m_binary_idx_list;
 
   const std::vector<size_t>& m_non_fixed_var_idx_list;
+
+  // // The same state in the form that the built-in strategies read, if
+  // there is one and it is active.
+  const Search_Index* m_index;
 };
 
 inline Readonly_Ctx::Readonly_Ctx(
@@ -119,7 +126,8 @@ inline Readonly_Ctx::Readonly_Ctx(
     const bool& p_current_obj_breakthrough,
     const std::vector<size_t>& p_binary_idx_list,
     const std::vector<size_t>& p_non_fixed_var_idx_list,
-    double p_opt_tolerance)
+    double p_opt_tolerance,
+    const Search_Index* p_index)
     : m_model_manager(p_model_manager), m_opt_tolerance(p_opt_tolerance),
       m_var_current_value(p_var_current_value),
       m_var_best_value(p_var_best_value), m_con_activity(p_con_activity),
@@ -136,6 +144,6 @@ inline Readonly_Ctx::Readonly_Ctx(
       m_current_obj_breakthrough(p_current_obj_breakthrough),
       m_cur_step(p_cur_step), m_last_improve_step(p_last_improve_step),
       m_binary_idx_list(p_binary_idx_list),
-      m_non_fixed_var_idx_list(p_non_fixed_var_idx_list)
+      m_non_fixed_var_idx_list(p_non_fixed_var_idx_list), m_index(p_index)
 {
 }

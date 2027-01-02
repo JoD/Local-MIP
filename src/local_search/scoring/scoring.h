@@ -14,6 +14,7 @@
 #pragma once
 
 #include "../context/context.h"
+#include "../search_index.h"
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -57,9 +58,12 @@ public:
                  long& p_current_neighbor_subscore,
                  size_t& p_current_best_age,
                  size_t& p_current_best_var_idx,
-                 double& p_current_best_delta);
+                 double& p_current_best_delta,
+                 Search_Index* p_index = nullptr);
 
     const Readonly_Ctx& m_shared;
+
+    Search_Index* m_index;
 
     std::vector<uint32_t>& m_binary_op_stamp;
 
@@ -103,7 +107,20 @@ public:
                       size_t p_var_idx,
                       double p_delta) const;
 
+  // The same as score_neighbor for each of these moves, from the index.
+  void score_neighbors(Neighbor_Ctx& p_ctx,
+                       const size_t* p_var_idxs,
+                       const double* p_deltas,
+                       size_t p_num) const;
+
   inline bool has_lift_callback() const;
+
+  // Whether the chosen lift move depends on the best moves only, and not on
+  // the order or number of those that gain nothing.
+  bool ignores_useless_lifts() const
+  {
+    return !m_lift_cbk && m_lift_method == Lift_Method::lift_age;
+  }
 
   inline bool has_neighbor_callback() const;
 

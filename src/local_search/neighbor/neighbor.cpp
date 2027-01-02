@@ -22,7 +22,6 @@
 #include <random>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -234,3 +233,88 @@ double Neighbor::equality_mixed_tight_operation(size_t p_con_idx,
   }
   return delta;
 }
+
+template <Neighbor::Tabu Rule>
+void Neighbor::append_tight_ops(Neighbor_Ctx& p_ctx, size_t p_con_idx)
+{
+  const auto& shared = p_ctx.m_shared;
+  const Search_Index& index = *shared.m_index;
+  const Search_Index::Con& con = index.con(p_con_idx);
+  const Search_Index::Row& row = index.row(p_con_idx);
+  const double gap = con.activity - con.constant;
+  const bool equality = Search_Index::is_equality(con);
+  const bool satisfied =
+      p_con_idx != 0 && index.is_satisfied(con, con.activity);
+  // A binary variable flips if that moves the activity towards the bound:
+  // down in a violated inequality, and up in a satisfied one or an
+  // equality below its bound. The flip has to be worth at least half a
+  // step of an equality, and a satisfied inequality has to have room for
+  // it.
+  const bool upwards = satisfied || (equality && gap < 0);
+  double max_coeff = k_inf;
+  if (equality)
+    max_coeff = 2 * std::fabs(gap);
+  else if (satisfied)
+    max_coeff = -gap;
+  const double zero_tolerance = shared.m_model_manager.zero_tolerance();
+  const size_t step = shared.m_cur_step;
+  if (m_tight_var_idxs.size() < row.size)
+  {
+    m_tight_var_idxs.resize(row.size);
+    m_tight_deltas.resize(row.size);
+  }
+  size_t* op_var_idxs = m_tight_var_idxs.data();
+  double* op_var_deltas = m_tight_deltas.data();
+  size_t size = 0;
+  const auto add_term = [&](size_t p_term_idx)
+  {
+    const size_t var_idx = row.var_idxs[p_term_idx];
+    const Search_Index::Var& var = index.var(var_idx);
+    const double coeff = row.coeffs[p_term_idx];
+    double delta;
+    bool is_op;
+    if (var.binary && (!satisfied || gap <= 0))
+    {
+      delta = static_cast<double>((coeff > 0) == upwards) - var.value;
+      is_op = (delta != 0) & (std::fabs(coeff) <= max_coeff) &
+              !is_effectively_zero(coeff, zero_tolerance);
+    }
+    else
+    {
+      if (p_con_idx == 0)
+        delta = breakthrough_operation(p_term_idx, var_idx, p_ctx);
+      else if (equality)
+        delta = equality_mixed_tight_operation(
+            p_con_idx, p_term_idx, var_idx, p_ctx);
+      else
+        delta = inequality_mixed_tight_operation(
+            p_con_idx, p_term_idx, var_idx, p_ctx);
+      is_op = !is_effectively_zero(delta, zero_tolerance);
+    }
+    if constexpr (Rule == Tabu::tenure)
+      is_op &=
+          step >= (delta < 0 ? var.allow_dec_step : var.allow_inc_step);
+    else
+      is_op = is_op && !tabu_latest(p_ctx, var_idx, delta);
+    op_var_idxs[size] = var_idx;
+    op_var_deltas[size] = delta;
+    size += is_op;
+  };
+  if (p_con_idx == 0)
+    index.for_each_open_term(add_term);
+  else
+    for (size_t term_idx = 0; term_idx < row.size; ++term_idx)
+      add_term(term_idx);
+  p_ctx.m_op_var_idxs.insert(
+      p_ctx.m_op_var_idxs.end(), op_var_idxs, op_var_idxs + size);
+  p_ctx.m_op_var_deltas.insert(
+      p_ctx.m_op_var_deltas.end(), op_var_deltas, op_var_deltas + size);
+}
+
+template void
+Neighbor::append_tight_ops<Neighbor::Tabu::tenure>(Neighbor_Ctx& p_ctx,
+                                                   size_t p_con_idx);
+
+template void
+Neighbor::append_tight_ops<Neighbor::Tabu::latest>(Neighbor_Ctx& p_ctx,
+                                                   size_t p_con_idx);

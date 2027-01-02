@@ -23,8 +23,10 @@
 
 Weight::Weight_Ctx::Weight_Ctx(const Readonly_Ctx& p_shared,
                                std::mt19937& p_rng,
-                               std::vector<size_t>& p_con_weight)
-    : m_shared(p_shared), m_rng(p_rng), m_con_weight(p_con_weight)
+                               std::vector<size_t>& p_con_weight,
+                               Search_Index* p_index)
+    : m_shared(p_shared), m_rng(p_rng), m_con_weight(p_con_weight),
+      m_index(p_index)
 {
 }
 
@@ -89,25 +91,41 @@ void Weight::smooth_update(Weight_Ctx& p_ctx) const
     return;
   }
 
+  const bool use_index = Search_Index::is_active(p_ctx.m_index);
   const size_t con_num = p_ctx.m_shared.m_model_manager.con_num();
   for (size_t con_idx = 1; con_idx < con_num; ++con_idx)
   {
     const bool is_sat =
         p_ctx.m_shared.m_con_pos_in_unsat_idxs[con_idx] == SIZE_MAX;
     if (is_sat && p_ctx.m_con_weight[con_idx] > 0)
+    {
       p_ctx.m_con_weight[con_idx]--;
+      if (use_index)
+        p_ctx.m_index->lower_weight(con_idx);
+    }
   }
   if (p_ctx.m_shared.m_is_found_feasible &&
       p_ctx.m_shared.m_current_obj_breakthrough &&
       p_ctx.m_con_weight[0] > 0)
+  {
     p_ctx.m_con_weight[0]--;
+    if (use_index)
+      p_ctx.m_index->lower_objective_weight();
+  }
 }
 
 void Weight::monotone_update(Weight_Ctx& p_ctx) const
 {
+  const bool use_index = Search_Index::is_active(p_ctx.m_index);
   for (size_t con_idx : p_ctx.m_shared.m_con_unsat_idxs)
     p_ctx.m_con_weight[con_idx]++;
+  if (use_index)
+    p_ctx.m_index->raise_weights(p_ctx.m_shared.m_con_unsat_idxs);
   if (p_ctx.m_shared.m_is_found_feasible &&
       p_ctx.m_shared.m_con_unsat_idxs.empty())
+  {
     p_ctx.m_con_weight[0]++;
+    if (use_index)
+      p_ctx.m_index->raise_objective_weight();
+  }
 }

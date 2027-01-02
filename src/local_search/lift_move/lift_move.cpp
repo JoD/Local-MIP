@@ -20,6 +20,27 @@
 bool Local_Search::lift_move()
 {
   const bool validate_selected_move = m_scoring.has_lift_callback();
+  // With integral costs, a move that gains nothing never stands in the way
+  // of one that does.
+  const bool only_open_terms = m_index.is_active() &&
+                               m_scoring.ignores_useless_lifts() &&
+                               m_readonly_ctx.m_opt_tolerance < 1;
+  auto evaluate_open_lift_moves = [this](bool p_recompute_deltas)
+  {
+    const auto& model_obj = m_model_manager->obj();
+    if (p_recompute_deltas)
+      std::fill(m_var_lift_delta.begin(), m_var_lift_delta.end(), 0.0);
+    m_index.for_each_open_term(
+        [&](size_t p_term_idx)
+        {
+          const size_t var_idx = model_obj.var_idx(p_term_idx);
+          double& delta = m_var_lift_delta[p_term_idx];
+          if (p_recompute_deltas)
+            delta = lift_move_operation(p_term_idx, var_idx);
+          if (delta != 0)
+            m_scoring.score_lift(m_lift_ctx, var_idx, delta);
+        });
+  };
   auto evaluate_lift_moves = [this](bool p_recompute_deltas)
   {
     const auto& model_obj = m_model_manager->obj();
@@ -53,7 +74,10 @@ bool Local_Search::lift_move()
 
   reset_op(true);
   m_strict_feas = true;
-  evaluate_lift_moves(!m_is_keep_feas);
+  if (only_open_terms)
+    evaluate_open_lift_moves(!m_is_keep_feas);
+  else
+    evaluate_lift_moves(!m_is_keep_feas);
   if (apply_best_lift_move())
   {
     size_t obj_term_idx =
@@ -62,6 +86,11 @@ bool Local_Search::lift_move()
       m_var_lift_delta[obj_term_idx] =
           lift_move_operation(obj_term_idx, m_best_var_idx);
     m_is_keep_feas = true;
+    if (m_index.is_active())
+    {
+      update_lift_deltas_around(m_best_var_idx);
+      return true;
+    }
     m_feas_touch_vars.clear();
     auto& best_model_var = m_model_manager->var(m_best_var_idx);
     for (auto con_idx : best_model_var.con_idx_set())
@@ -95,9 +124,59 @@ bool Local_Search::lift_move()
   return false;
 }
 
+void Local_Search::update_lift_deltas_around(size_t p_var_idx)
+{
+  // A stamp of its own, as the best move is chosen already.
+  reset_op(true);
+  const uint32_t stamp = m_binary_op_stamp_token;
+  for (const Search_Index::Term& term : m_index.column(p_var_idx))
+  {
+    const Search_Index::Row& row = m_index.row(term.con_idx);
+    for (size_t term_idx = 0; term_idx < row.size; ++term_idx)
+    {
+      const size_t var_idx = row.var_idxs[term_idx];
+      Search_Index::Var& var = m_index.var(var_idx);
+      if (!var.in_objective || var.stamp == stamp)
+        continue;
+      var.stamp = stamp;
+      const size_t obj_term_idx =
+          m_model_manager->var_id_to_obj_idx(var_idx);
+      m_var_lift_delta[obj_term_idx] =
+          lift_move_operation(obj_term_idx, var_idx);
+    }
+  }
+}
+
+double Local_Search::lift_flip_operation(size_t p_var_idx) const
+{
+  const Search_Index::Var& var = m_index.var(p_var_idx);
+  const double target = m_var_obj_cost[p_var_idx] > 0 ? 0 : 1;
+  const double delta = target - var.value;
+  if (delta == 0)
+    return 0;
+  // All constraints are satisfied, so that a flip gains nothing in any,
+  // and loses something where it breaks one that has a weight.
+  if (m_index.flip_score(p_var_idx) < 0)
+    return 0;
+  for (const Search_Index::Term& term : m_index.column(p_var_idx))
+  {
+    if (is_effectively_zero(term.coeff, m_model_manager->zero_tolerance()))
+      continue;
+    const Search_Index::Con& con = m_index.con(term.con_idx);
+    const double step = term.coeff * delta;
+    if (Search_Index::is_equality(con) ||
+        (step > 0 && con.activity - con.constant > -step))
+      return 0;
+  }
+  return delta;
+}
+
 double Local_Search::lift_move_operation(size_t p_term_idx,
                                          size_t p_var_idx)
 {
+  if (m_index.is_active() && m_strict_feas &&
+      m_index.var(p_var_idx).binary)
+    return lift_flip_operation(p_var_idx);
   auto& model_var = m_model_manager->var(p_var_idx);
   m_var_LB_feas_delta[p_term_idx] =
       model_var.lower_bound() - m_var_current_value[p_var_idx];
